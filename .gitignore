@@ -1,0 +1,22 @@
+# Rahasia
+.env
+.env.*
+!.env.example
+
+# Hasil build
+bin/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+backend/internal/webui/dist/assets/
+
+# Dependency
+node_modules/
+
+# Editor dan OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Pengaturan lokal Claude Code (bisa berisi data pribadi)
+.claude/settings.local.json
