@@ -1,0 +1,361 @@
+// ZTix: skema database PostgreSQL dalam format DBML.
+// Tempel isi file ini di https://dbdiagram.io untuk melihat diagramnya.
+// Sumber kebenaran tetap seluruh migrasi di backend/internal/store/postgres/migrations/.
+// Kolom status memakai text + CHECK di PostgreSQL, nilai yang diizinkan ditulis di note kolom.
+
+Project ZTix {
+  database_type: 'PostgreSQL'
+  Note: '''
+  Platform tiket event dengan zona kursi bernomor (grid) dan zona berdiri (kuota).
+  Diturunkan dari Domain Class Diagram laporan UTS RPL (Gambar 7.1).
+  '''
+}
+
+// ---------------- Akun ----------------
+
+Table users {
+  id uuid [pk, default: `gen_random_uuid()`]
+  name text [not null]
+  email text [not null, note: 'Unik tanpa membedakan huruf besar (index lower(email))']
+  phone text [not null, default: '']
+  role text [not null, note: 'BUYER | ORGANIZER | ADMIN | CHECKIN_STAFF']
+  password_hash text [not null, note: 'pbkdf2-sha256$600000$salt$hash']
+  organization_name text [not null, default: '']
+  verified boolean [not null, default: false, note: 'Penyelenggara wajib diverifikasi admin (FR-02)']
+  google_subject text [not null, default: '', note: 'ID akun Google untuk login pembeli (migrasi 0002)']
+  created_by uuid [note: 'Event Partner yang membuat akun CHECKIN_STAFF (migrasi 0003)']
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    `lower(email)` [unique, name: 'users_email_lower_uq']
+    google_subject [unique, name: 'users_google_subject_uq', note: 'Partial: hanya subject yang tidak kosong']
+  }
+  Note: 'Generalization User → Buyer/Organizer/Admin/CheckInStaff disimpan dalam satu tabel dengan kolom role.'
+}
+
+Table sessions {
+  token_hash bytea [pk, note: 'SHA-256 dari token cookie, token asli tidak disimpan']
+  user_id uuid [not null]
+  csrf_token text [not null]
+  expires_at timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    user_id [name: 'sessions_user_idx']
+  }
+}
+
+// ---------------- Katalog ----------------
+
+Table events {
+  id uuid [pk, default: `gen_random_uuid()`]
+  organizer_id uuid [not null]
+  reviewed_by uuid [note: 'Admin yang menyetujui']
+  title text [not null]
+  venue_name text [not null]
+  venue_map_url text [not null, default: '', note: 'Tidak dipakai lagi sejak migrasi 0006, denah ada di event_media']
+  start_at timestamptz [not null]
+  sales_start timestamptz [not null, note: 'CHECK sales_start < sales_end']
+  sales_end timestamptz [not null]
+  status text [not null, default: 'DRAFT', note: 'DRAFT | PENDING_REVIEW | PUBLISHED | FINISHED']
+  max_tickets_per_order int [not null, default: 4, note: 'CHECK 1..10 (FR-09)']
+  hold_minutes int [not null, default: 15, note: 'CHECK 10..30 (AS-04)']
+  layout_locked boolean [not null, default: false, note: 'true setelah tiket pertama terjual (AS-08)']
+  venue_capacity int [note: 'Kapasitas izin venue, CHECK 1..1000000. NULL untuk event sebelum migrasi 0007 (tidak divalidasi)']
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    start_at [name: 'events_published_start_idx', note: "Partial: WHERE status = 'PUBLISHED', dipakai EventFinishJob (migrasi 0008)"]
+  }
+}
+
+Table layout_templates {
+  id uuid [pk, default: `gen_random_uuid()`]
+  organizer_id uuid [not null]
+  name text [not null]
+  rows int [not null, note: 'CHECK 1..100']
+  columns int [not null, note: 'CHECK 1..100']
+  cells jsonb [not null, note: 'LayoutInput: {cells: ["RR.VV", "RSSSR", ...], rowLabels: [...]}. R V . X S']
+  created_at timestamptz [not null, default: `now()`]
+  Note: 'Template disalin ke zona saat dipakai, bukan ditautkan (AS-03).'
+}
+
+Table zones {
+  id uuid [pk, default: `gen_random_uuid()`]
+  event_id uuid [not null]
+  name text [not null]
+  type text [not null, note: 'SEATED | STANDING']
+  copied_from_template uuid [note: 'Hanya catatan asal, ON DELETE SET NULL']
+  rows int [not null, default: 0, note: 'SEATED']
+  columns int [not null, default: 0, note: 'SEATED']
+  price_regular bigint [not null, default: 0, note: 'SEATED, rupiah, CHECK >= 0']
+  price_vip bigint [not null, default: 0, note: 'SEATED, rupiah, CHECK >= 0']
+  capacity int [not null, default: 0, note: 'STANDING']
+  held_count int [not null, default: 0, note: 'STANDING']
+  sold_count int [not null, default: 0, note: 'STANDING']
+  price bigint [not null, default: 0, note: 'STANDING, rupiah']
+  stage_position text [not null, default: 'TOP', note: 'SEATED: TOP | BOTTOM | LEFT | RIGHT | NONE (migrasi 0006)']
+  stage_areas jsonb [not null, default: '[]', note: 'SEATED: panggung di dalam grid, [{row, col, rows, cols}], maksimal 10 persegi (migrasi 0007)']
+
+  Indexes {
+    event_id [name: 'zones_event_idx']
+  }
+  Note: 'CHECK (held_count + sold_count <= capacity) menjaga kuota zona berdiri (NFR-01).'
+}
+
+Table seats {
+  id uuid [pk, default: `gen_random_uuid()`]
+  zone_id uuid [not null]
+  row_label text [not null]
+  number int [not null, note: 'Nomor dalam baris, lorong tidak diberi nomor']
+  grid_row int [not null]
+  grid_col int [not null]
+  seat_class text [not null, note: 'REGULAR | VIP']
+  status text [not null, default: 'AVAILABLE', note: 'AVAILABLE | HELD | SOLD | BLOCKED']
+  held_by_order uuid [note: 'Order pemegang hold, bukan foreign key']
+  held_until timestamptz [note: 'Lazy expiry: HELD dengan held_until <= now() dianggap tersedia']
+
+  Indexes {
+    (zone_id, row_label, number) [unique]
+    (zone_id, grid_row, grid_col) [unique]
+    zone_id [name: 'seats_zone_idx']
+    held_by_order [name: 'seats_held_by_idx', note: 'Partial: WHERE held_by_order IS NOT NULL']
+  }
+  Note: 'CHECK: status HELD wajib punya held_by_order dan held_until.'
+}
+
+// ---------------- Transaksi ----------------
+
+Table orders {
+  id uuid [pk, note: 'Dibuat aplikasi, tanpa default']
+  code text [not null, unique, note: 'ZTX-YYYYMMDD-XXXXXX']
+  buyer_id uuid [not null]
+  event_id uuid [not null]
+  zone_id uuid [not null, note: 'Satu order satu zona (AS-01)']
+  zone_type text [not null, note: 'SEATED | STANDING']
+  status text [not null, note: 'AWAITING_PAYMENT | PAID | EXPIRED | FAILED | CANCELLED | NEEDS_REFUND | REFUNDED (migrasi 0008)']
+  quantity int [not null, note: 'CHECK 1..10']
+  subtotal bigint [not null]
+  service_fee bigint [not null]
+  total bigint [not null]
+  buyer_name text [not null, default: '']
+  buyer_email text [not null, default: '']
+  buyer_phone text [not null, default: '']
+  hold_expires_at timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  refund_ref text [not null, default: '', note: 'Nomor referensi refund dari dashboard Xendit (migrasi 0008)']
+  refunded_at timestamptz [note: 'Waktu admin menandai refund selesai. CHECK: status REFUNDED wajib punya refund_ref dan refunded_at']
+
+  Indexes {
+    buyer_id [name: 'orders_buyer_idx']
+    hold_expires_at [name: 'orders_awaiting_expiry_idx', note: "Partial: WHERE status = 'AWAITING_PAYMENT'"]
+    (event_id, created_at) [name: 'orders_event_created_idx', note: 'created_at DESC, daftar transaksi Event Partner (migrasi 0003)']
+  }
+}
+
+Table order_items {
+  id uuid [pk, default: `gen_random_uuid()`]
+  order_id uuid [not null]
+  seat_id uuid [note: 'NULL untuk zona berdiri']
+  price bigint [not null]
+
+  Indexes {
+    order_id [name: 'order_items_order_idx']
+  }
+}
+
+Table payments {
+  id uuid [pk, default: `gen_random_uuid()`]
+  order_id uuid [not null]
+  method text [not null, note: 'BCA_VA | BNI_VA | BRI_VA | QRIS']
+  gateway_ref text [not null, default: '']
+  amount bigint [not null]
+  status text [not null, default: 'PENDING', note: 'PENDING | SETTLEMENT | EXPIRE | DENY | CANCEL']
+  instruction jsonb [not null, default: '{}', note: 'PaymentInstruction: nomor VA atau QRIS']
+  expires_at timestamptz [not null]
+  paid_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  ready boolean [not null, default: true, note: 'false = cadangan, tagihan Xendit sedang dibuat (migrasi 0005)']
+
+  Indexes {
+    order_id [name: 'payments_order_idx']
+    order_id [unique, name: 'payments_one_pending_idx', note: "Partial: WHERE status = 'PENDING'. Menjamin satu tagihan per order"]
+  }
+}
+
+Table order_idempotency_keys {
+  buyer_id uuid [not null]
+  idem_key text [not null, note: "CHECK idem_key ~ '^[A-Za-z0-9_-]{16,128}$'"]
+  request_hash text [not null, note: 'SHA-256 dari zona, kursi terurut, dan jumlah']
+  order_id uuid [not null, note: 'FK DEFERRABLE INITIALLY DEFERRED: kunci diklaim sebelum order dibuat di transaksi yang sama']
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (buyer_id, idem_key) [pk]
+    order_id [name: 'order_idempotency_keys_order_idx']
+  }
+  Note: 'Header Idempotency-Key pada POST /api/orders. Migrasi 0005.'
+}
+
+Table payment_notifications {
+  id bigserial [pk]
+  order_code text [not null]
+  transaction_status text [not null]
+  signature_valid boolean [not null]
+  payload jsonb [not null, note: 'Notifikasi mentah, termasuk yang signature-nya tidak valid']
+  received_at timestamptz [not null, default: `now()`]
+  Note: 'Log audit, tidak ditautkan ke orders agar notifikasi dengan order_id palsu tetap tercatat.'
+}
+
+// ---------------- Tiket ----------------
+
+Table tickets {
+  id uuid [pk, default: `gen_random_uuid()`]
+  order_item_id uuid [not null, unique, note: '1 item → 0..1 tiket']
+  order_id uuid [not null]
+  event_id uuid [not null]
+  zone_name text [not null, note: 'Salinan saat tiket terbit']
+  seat_label text [not null, default: '', note: 'Kosong untuk zona berdiri']
+  qr_token text [not null, unique, note: '256 bit acak, base64url']
+  status text [not null, default: 'ACTIVE', note: 'ACTIVE | USED | CANCELLED']
+  issued_at timestamptz [not null, default: `now()`]
+  checked_in_at timestamptz
+
+  Indexes {
+    order_id [name: 'tickets_order_idx']
+    (event_id, status) [name: 'tickets_event_status_idx', note: 'Hitungan tiket per event (migrasi 0003)']
+  }
+}
+
+Table check_ins {
+  id uuid [pk, default: `gen_random_uuid()`]
+  ticket_id uuid [not null, unique, note: 'Satu tiket hanya sekali check-in (FR-14)']
+  staff_id uuid [not null]
+  scanned_at timestamptz [not null, default: `now()`]
+}
+
+Table checkin_logs {
+  id uuid [pk, default: `gen_random_uuid()`]
+  event_id uuid [not null]
+  ticket_id uuid [note: 'NULL untuk NOT_FOUND dan WRONG_EVENT']
+  staff_id uuid [not null]
+  outcome text [not null, note: 'VALID | ALREADY_USED | WRONG_EVENT | NOT_FOUND']
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (event_id, created_at) [name: 'checkin_logs_event_idx', note: 'created_at DESC']
+    (event_id, staff_id) [name: 'checkin_logs_staff_idx']
+  }
+  Note: 'Setiap pindaian termasuk yang ditolak (US-08, AC-04). Token QR tidak disimpan. Migrasi 0003.'
+}
+
+Table event_staff {
+  event_id uuid [not null]
+  user_id uuid [not null]
+  assigned_at timestamptz [not null, default: `now()`, note: 'Migrasi 0003']
+  assigned_by uuid [note: 'Penyelenggara yang menugaskan (migrasi 0003)']
+
+  Indexes {
+    (event_id, user_id) [pk]
+    user_id [name: 'event_staff_user_idx']
+  }
+}
+
+Table event_banners {
+  event_id uuid [pk, note: 'Satu banner per event']
+  content_type text [not null, note: "CHECK IN ('image/jpeg','image/png')"]
+  data bytea [not null, note: 'CHECK octet_length 1..614400 (600 KB)']
+  width int [not null, note: 'CHECK 1..4000, diisi server dari decoder']
+  height int [not null, note: 'CHECK 1..4000']
+  updated_at timestamptz [not null, default: `now()`, note: 'Penanda versi di imageUrl (?v=)']
+  Note: 'Banner lama berbentuk bytea (migrasi 0004). Tetap dibaca sampai penyelenggara mengunggah ulang; unggahan baru masuk bucket lewat event_media.'
+}
+
+Table event_media {
+  event_id uuid [not null]
+  kind text [not null, note: 'BANNER | VENUE_MAP']
+  object_path text [not null, note: 'events/<event_id>/<uuid>.(jpg|png) di bucket Supabase Storage']
+  content_type text [not null, note: "CHECK IN ('image/jpeg','image/png')"]
+  size_bytes int [not null, note: 'CHECK 1..4194304']
+  width int [not null, note: 'CHECK 1..4000, diisi server dari decoder']
+  height int [not null, note: 'CHECK 1..4000']
+  updated_at timestamptz [not null, default: `now()`, note: 'Penanda versi di imageUrl dan venueMapUrl (?v=)']
+
+  Indexes {
+    (event_id, kind) [pk]
+  }
+  Note: 'Letak gambar event di bucket privat. Isi gambar disajikan ulang oleh backend agar CSP tidak dilonggarkan. Migrasi 0006.'
+}
+
+// ---------------- Audit ----------------
+
+Table audit_logs {
+  id bigserial [pk]
+  actor_id uuid
+  action text [not null, note: 'event.review, organizer.verify, staff.create, staff.remove']
+  target text [not null]
+  detail jsonb [not null, default: '{}']
+  created_at timestamptz [not null, default: `now()`]
+}
+
+// ---------------- Relasi ----------------
+
+Ref: sessions.user_id > users.id [delete: cascade]
+Ref: events.organizer_id > users.id
+Ref: events.reviewed_by > users.id
+Ref: layout_templates.organizer_id > users.id [delete: cascade]
+Ref: zones.event_id > events.id [delete: cascade]
+Ref: zones.copied_from_template > layout_templates.id [delete: set null]
+Ref: seats.zone_id > zones.id [delete: cascade]
+Ref: orders.buyer_id > users.id
+Ref: orders.event_id > events.id
+Ref: orders.zone_id > zones.id
+Ref: order_items.order_id > orders.id [delete: cascade]
+Ref: order_items.seat_id > seats.id
+Ref: payments.order_id > orders.id
+Ref: tickets.order_item_id - order_items.id
+Ref: tickets.order_id > orders.id
+Ref: tickets.event_id > events.id
+Ref: check_ins.ticket_id - tickets.id
+Ref: check_ins.staff_id > users.id
+Ref: event_staff.event_id > events.id [delete: cascade]
+Ref: event_staff.user_id > users.id [delete: cascade]
+Ref: event_staff.assigned_by > users.id [delete: set null]
+Ref: users.created_by > users.id [delete: set null]
+Ref: checkin_logs.event_id > events.id [delete: cascade]
+Ref: checkin_logs.ticket_id > tickets.id
+Ref: checkin_logs.staff_id > users.id
+Ref: event_banners.event_id - events.id [delete: cascade]
+Ref: event_media.event_id > events.id [delete: cascade]
+Ref: order_idempotency_keys.buyer_id > users.id [delete: cascade]
+Ref: order_idempotency_keys.order_id > orders.id [delete: cascade]
+
+TableGroup akun {
+  users
+  sessions
+}
+
+TableGroup katalog {
+  events
+  layout_templates
+  zones
+  seats
+  event_staff
+  event_banners
+  event_media
+}
+
+TableGroup transaksi {
+  orders
+  order_idempotency_keys
+  order_items
+  payments
+  payment_notifications
+}
+
+TableGroup tiket {
+  tickets
+  check_ins
+  checkin_logs
+}

@@ -1,0 +1,1901 @@
+openapi: 3.1.0
+info:
+  title: ZTix API
+  version: 0.1.0
+  summary: API platform tiket event ZTix (zona kursi bernomor dan zona berdiri).
+  description: |
+    Kontrak API antara frontend dan backend ZTix. File ini adalah sumber kebenaran:
+    perubahan endpoint di `backend/internal/http-api` harus diikuti perubahan di sini,
+    dan test `TestOpenAPIMatchesRoutes` akan gagal bila keduanya tidak sama.
+
+    Penjelasan konvensi (autentikasi, CSRF, format error, rate limit) ada di
+    `docs/api/README.md`. ID kebutuhan (FR, UC, SEQ, AC) mengacu ke laporan UTS RPL.
+  license:
+    name: Hak cipta tim proyek ZTix
+servers:
+  - url: http://localhost:8080
+    description: Development lokal
+tags:
+  - name: Sistem
+  - name: Auth
+    description: Registrasi, login, session (FR-01)
+  - name: Katalog
+    description: Daftar event dan peta kursi publik (FR-06, FR-07)
+  - name: Pembelian
+    description: Hold, checkout, pembatalan (UC-07, FR-08 s.d. FR-10, FR-12)
+  - name: Pembayaran
+    description: Notifikasi payment gateway (FR-11)
+  - name: Tiket
+    description: E-ticket milik pembeli (FR-13)
+  - name: Check-in
+    description: Validasi QR oleh petugas (FR-14)
+  - name: Penyelenggara
+    description: Event, zona, layout grid, template, statistik (FR-03 s.d. FR-05, FR-15)
+  - name: Admin
+    description: Verifikasi, review event, order perlu refund (FR-02, temuan T1)
+
+paths:
+  /healthz:
+    get:
+      tags: [Sistem]
+      operationId: healthz
+      summary: Liveness, proses hidup
+      responses:
+        "200":
+          description: Proses hidup
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusOk" }
+  /readyz:
+    get:
+      tags: [Sistem]
+      operationId: readyz
+      summary: Readiness, database bisa dihubungi dalam 2 detik
+      responses:
+        "200":
+          description: Siap melayani
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusOk" }
+        "503":
+          description: Database tidak bisa dihubungi
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  # ---------------- Auth ----------------
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Daftar akun pembeli atau penyelenggara
+      description: Role ADMIN dan CHECKIN_STAFF tidak bisa didaftarkan lewat endpoint ini. Rate limit 10 per menit per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Akun dibuat. Login dilakukan terpisah.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, role]
+                properties:
+                  id: { type: string, format: uuid }
+                  role: { $ref: "#/components/schemas/Role" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Login dan membuat session
+      description: Mengirim cookie session HttpOnly dan token CSRF di body. Rate limit 10 per menit per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+            example: { email: buyer@ztix.local, password: ZTix-dev-12345 }
+      responses:
+        "200":
+          description: Login berhasil
+          headers:
+            Set-Cookie:
+              description: "`__Host-ztix_session` di production, `ztix_session` di development. HttpOnly, SameSite=Lax, Path=/."
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/auth/google/start:
+    get:
+      tags: [Auth]
+      operationId: startGoogleAuth
+      summary: Memulai login atau pendaftaran pembeli dengan Google
+      description: Mengarahkan browser ke Google memakai authorization code, state, nonce, dan PKCE. Endpoint ini tersedia setelah konfigurasi OAuth Google diisi.
+      parameters:
+        - name: intent
+          in: query
+          required: false
+          schema: { type: string, enum: [login, register], default: login }
+        - name: next
+          in: query
+          required: false
+          description: Path internal untuk tujuan setelah login; URL eksternal diabaikan.
+          schema: { type: string }
+      responses:
+        "302": { description: Browser diarahkan ke Google }
+        "303": { description: OAuth Google belum tersedia atau gagal dimulai }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/auth/google/callback:
+    get:
+      tags: [Auth]
+      operationId: completeGoogleAuth
+      summary: Menyelesaikan callback OAuth Google
+      description: Memeriksa state, PKCE, tanda tangan token, issuer, audience, nonce, expiry, serta email terverifikasi; lalu membuat session dan mengarahkan browser kembali ke aplikasi.
+      parameters:
+        - name: code
+          in: query
+          required: false
+          schema: { type: string }
+        - name: state
+          in: query
+          required: false
+          schema: { type: string }
+        - name: error
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "303": { description: Browser diarahkan kembali ke halaman autentikasi atau halaman tujuan setelah session dibuat }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Menghapus session di server dan cookie di browser
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: "Logout berhasil" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/auth/session:
+    get:
+      tags: [Auth]
+      operationId: getSession
+      summary: Data pengguna yang sedang login dan token CSRF
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Session aktif
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ---------------- Katalog ----------------
+  /api/events:
+    get:
+      tags: [Katalog]
+      operationId: listEvents
+      summary: Event yang tayang dan belum dimulai (maks 100)
+      responses:
+        "200":
+          description: Daftar event
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Event" }
+  /api/events/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Katalog]
+      operationId: getEvent
+      summary: Detail event tayang beserta zonanya
+      responses:
+        "200":
+          description: Detail event
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event, zones]
+                properties:
+                  event: { $ref: "#/components/schemas/Event" }
+                  zones:
+                    type: array
+                    items: { $ref: "#/components/schemas/Zone" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/events/{id}/banner:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Katalog]
+      operationId: getEventBanner
+      summary: Gambar banner event
+      description: |
+        Alamatnya diambil dari `imageUrl` pada Event, yang membawa `?v=<waktu ubah>` agar browser boleh
+        menyimpan cache lama. Banner event tayang bisa dilihat semua orang dan dikirim dengan
+        `Cache-Control: public, max-age=31536000, immutable`. Banner event yang belum tayang hanya bisa
+        dilihat penyelenggaranya (pratinjau) dengan `Cache-Control: private, no-store`; pengguna lain
+        mendapat 404. Berkasnya disimpan di bucket Supabase Storage yang privat, lalu disajikan ulang
+        dari origin sendiri sehingga CSP `img-src` tidak perlu dilonggarkan.
+      parameters:
+        - $ref: "#/components/parameters/MediaVersion"
+      responses:
+        "200": { $ref: "#/components/responses/Image" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/StorageUnavailable" }
+  /api/events/{id}/venue-map:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Katalog]
+      operationId: getEventVenueMap
+      summary: Gambar denah venue
+      description: |
+        Alamatnya diambil dari `venueMapUrl` pada Event. Aturan akses dan cache sama dengan banner:
+        publik untuk event tayang, hanya pemilik untuk event yang belum tayang.
+      parameters:
+        - $ref: "#/components/parameters/MediaVersion"
+      responses:
+        "200": { $ref: "#/components/responses/Image" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/StorageUnavailable" }
+  /api/zones/{id}/seats:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Katalog]
+      operationId: getSeatMap
+      summary: Peta kursi zona kursi pada event tayang
+      description: Kursi HELD yang waktu hold-nya sudah lewat ditampilkan AVAILABLE (lazy expiry, temuan T4).
+      responses:
+        "200":
+          description: Daftar kursi urut baris lalu kolom
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Seat" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ---------------- Pembelian ----------------
+  /api/orders:
+    post:
+      tags: [Pembelian]
+      operationId: createOrder
+      summary: Menahan kursi atau kuota dan membuat order (SEQ-02 s.d. SEQ-11)
+      description: |
+        Semua kursi ditahan sekaligus atau tidak sama sekali (FR-09). Satu order hanya
+        untuk satu zona (AS-01). Isi `seatIds` untuk zona kursi, atau `quantity` untuk
+        zona berdiri. Rate limit 20 per menit per pengguna.
+
+        Header `Idempotency-Key` membuat permintaan ini aman diulang. Kunci dicatat per
+        pembeli di transaksi yang sama dengan hold, sehingga permintaan kedua dengan kunci
+        dan pilihan yang sama, termasuk yang datang bersamaan, tidak menahan apa pun dan
+        menerima order yang sudah ada dengan status 200 serta header `Idempotent-Replayed`.
+        Kunci yang sama untuk pilihan berbeda ditolak dengan 422. Tanpa header, setiap
+        permintaan membuat order baru.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Kunci acak dari klien, dipakai ulang selama pilihan kursi atau jumlah sama
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{16,128}$" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateOrderRequest" }
+            examples:
+              kursi:
+                summary: Zona kursi
+                value: { zoneId: 7c1e2a0e-0000-4000-8000-000000000001, selection: { seatIds: [a1, a2] } }
+              berdiri:
+                summary: Zona berdiri
+                value: { zoneId: 7c1e2a0e-0000-4000-8000-000000000002, selection: { quantity: 2 } }
+      responses:
+        "200":
+          description: Order dengan Idempotency-Key yang sama sudah ada, dikembalikan apa adanya tanpa hold baru
+          headers:
+            Idempotent-Replayed:
+              schema: { type: string, const: "true" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "201":
+          description: Hold berhasil, order menunggu pembayaran
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: Idempotency-Key sudah dipakai untuk pilihan lain (IDEMPOTENCY_KEY_REUSED)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Kursi direbut order lain (SEAT_UNAVAILABLE), kuota tidak cukup, atau event tidak sedang dijual
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/SeatUnavailableError"
+                  - $ref: "#/components/schemas/Error"
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/orders/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Pembelian]
+      operationId: getOrder
+      summary: Status order milik pembeli
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/orders/{id}/checkout:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Pembelian]
+      operationId: checkout
+      summary: Menyimpan data pemesan dan membuat transaksi pembayaran (SEQ-15 s.d. SEQ-19)
+      description: |
+        Batas bayar di gateway sama dengan sisa waktu hold (AS-05). Idempoten: memanggil
+        ulang dengan metode yang sama mengembalikan kode bayar yang sama. Mengganti metode
+        setelah kode bayar dibuat ditolak dengan 409. Total di luar batas nominal metode
+        (misalnya BCA VA minimal Rp10.000) ditolak dengan 400 sebelum gateway dipanggil.
+
+        Xendit tidak menyediakan header idempotensi untuk payment request, jadi server
+        mencadangkan baris pembayaran lebih dulu dan hanya pemegang cadangan yang memanggil
+        gateway. Permintaan lain yang datang saat tagihan sedang dibuat menerima 409
+        PAYMENT_IN_PROGRESS dengan header `Retry-After`, lalu cukup mengulang permintaan.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CheckoutRequest" }
+      responses:
+        "200":
+          description: Instruksi pembayaran
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentInstruction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            Status order tidak memungkinkan (INVALID_STATE), metode berbeda dari yang sudah
+            dipilih, atau tagihan sedang dibuat oleh permintaan lain (PAYMENT_IN_PROGRESS).
+          headers:
+            Retry-After:
+              description: Detik tunggu sebelum mengulang, hanya untuk PAYMENT_IN_PROGRESS
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "410":
+          description: Waktu hold sudah habis (HOLD_EXPIRED)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "502":
+          description: Payment gateway menolak atau tidak bisa dihubungi (PAYMENT_UNAVAILABLE). Detail hanya dicatat di log server.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /api/orders/{id}/payment:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Pembelian]
+      operationId: getPaymentInstruction
+      summary: Instruksi pembayaran terakhir, untuk menampilkan ulang setelah refresh
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Instruksi pembayaran
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentInstruction" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/orders/{id}/cancel:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Pembelian]
+      operationId: cancelOrder
+      summary: Pembeli membatalkan order sebelum membayar (alternative flow A3)
+      description: Idempoten. Membatalkan order yang sudah dibatalkan menjawab 204 tanpa perubahan.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: "Order dibatalkan, kursi atau kuota dilepas" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/me/tickets:
+    get:
+      tags: [Tiket]
+      operationId: listMyTickets
+      summary: E-ticket milik pembeli (UC-11)
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar tiket
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Ticket" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/me/orders:
+    get:
+      tags: [Tiket]
+      operationId: listMyOrders
+      summary: Riwayat transaksi pembeli, termasuk yang belum dibayar, kedaluwarsa, gagal, dan dibatalkan
+      description: |
+        Dibagi per halaman. Order `AWAITING_PAYMENT` selalu ditaruh paling atas, lalu sisanya diurutkan
+        dari yang terbaru. `counts` menghitung order per status tanpa memperhatikan filter `status`,
+        sehingga angka pada tombol filter tetap lengkap. Halaman Transaksi memanggilnya tiap 5 detik
+        selama `counts.AWAITING_PAYMENT` lebih dari nol, dan tiap 30 detik bila tidak ada. Order yang
+        `holdExpiresAt`-nya sudah lewat boleh masih `AWAITING_PAYMENT` sampai disapu job hold expiry;
+        frontend menampilkannya sebagai "Waktu habis".
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/StatusFilter"
+      responses:
+        "200":
+          description: Daftar order milik pembeli yang login
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrderList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  # ---------------- Pembayaran ----------------
+  /api/webhooks/payment:
+    post:
+      tags: [Pembayaran]
+      operationId: paymentWebhook
+      summary: Notifikasi status transaksi dari payment gateway (SEQ-22 s.d. SEQ-35)
+      description: |
+        Dipanggil server Xendit (Payments API v3), tanpa session dan tanpa CSRF. Keaslian
+        dicek dengan header `x-callback-token` yang dibandingkan secara waktu-konstan dengan
+        `XENDIT_WEBHOOK_TOKEN`. Order hanya menjadi lunas pada event `payment.capture` dengan
+        status `SUCCEEDED`, mata uang IDR, dan nominal capture sama dengan total order.
+        Body maksimal 64 KiB. Field lain dari Xendit diterima dan diabaikan.
+        Respons non-2xx membuat Xendit mengirim ulang notifikasi.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentNotification" }
+      responses:
+        "200":
+          description: Notifikasi diproses atau sengaja diabaikan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusOk" }
+        "400":
+          description: Payload rusak, order tidak dikenal, atau nominal tidak cocok (REJECTED)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "403":
+          description: x-callback-token tidak valid (INVALID_SIGNATURE)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  # ---------------- Check-in ----------------
+  /api/checkin:
+    post:
+      tags: [Check-in]
+      operationId: checkIn
+      summary: Validasi QR e-ticket oleh petugas yang ditugaskan (SEQ check-in, AC-04)
+      description: |
+        Tiket yang tidak valid tetap dijawab 200 dengan `valid=false` dan alasannya. Setiap pindaian,
+        termasuk yang ditolak, dicatat di `checkin_logs` dalam transaksi yang sama dengan update tiket,
+        tanpa menyimpan token QR. Petugas yang tidak ditugaskan ke event, atau `eventId` yang bukan UUID,
+        dijawab 403 tanpa dicatat. Rate limit 120 per menit per petugas.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CheckInRequest" }
+      responses:
+        "200":
+          description: Hasil validasi
+          content:
+            application/json: 
+              schema: { $ref: "#/components/schemas/CheckInResult" }
+              examples:
+                valid: { value: { valid: true, zoneName: Tribun A, seatLabel: A5, checkedInAt: "2027-01-06T11:05:00Z" } }
+                sudahDipakai: { value: { valid: false, reason: ALREADY_USED, checkedInAt: "2027-01-06T11:05:00Z" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/checkin/events:
+    get:
+      tags: [Check-in]
+      operationId: listStaffEvents
+      summary: Event tayang tempat petugas yang login ditugaskan
+      description: Dipakai halaman pemindai agar petugas memilih event dari daftar, bukan mengetik ID. Event DRAFT, PENDING_REVIEW, dan FINISHED tidak ditampilkan.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar event, diurutkan dari yang paling dekat
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/StaffEvent" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  # ---------------- Penyelenggara ----------------
+  /api/organizer/events:
+    get:
+      tags: [Penyelenggara]
+      operationId: listOrganizerEvents
+      summary: Semua event milik penyelenggara, termasuk draft
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar event
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/OrganizerEvent" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Penyelenggara]
+      operationId: createEvent
+      summary: Membuat event baru berstatus DRAFT (FR-03)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventInput" }
+      responses:
+        "201":
+          description: Event dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganizerEvent" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/organizer/events/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: getOrganizerEvent
+      summary: Detail event milik penyelenggara beserta zona dan angka penjualannya
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Detail event
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event, zones]
+                properties:
+                  event: { $ref: "#/components/schemas/OrganizerEvent" }
+                  zones:
+                    type: array
+                    items: { $ref: "#/components/schemas/OrganizerZone" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/banner:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    put:
+      tags: [Penyelenggara]
+      operationId: setEventBanner
+      summary: Mengunggah atau mengganti banner event
+      description: |
+        Boleh pada status event apa pun. Jenis berkas dikenali dari isinya, bukan dari nama berkas:
+        hanya JPEG dan PNG yang diterima (SVG ditolak karena bisa berisi script). Kriteria banner:
+        maksimal 600 KB setelah base64 dibuka, minimal 1200x600 dan maksimal 4000x4000 piksel, serta
+        rasio lebar banding tinggi 1,5 sampai 2,2 (16:10, 16:9, dan 2:1 masuk). Server menyimpan ulang
+        gambar sehingga metadata EXIF ikut terbuang, mengunggahnya ke bucket dengan nama acak, lalu
+        menghapus objek lama. Frontend memotong dan memperkecil gambar ke lebar 1600 piksel dalam
+        format JPEG sebelum mengirim.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BannerInput" }
+      responses:
+        "200":
+          description: Banner tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imageUrl]
+                properties:
+                  imageUrl: { type: string, examples: ["/api/events/2b1f.../banner?v=1767225600000"] }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "503": { $ref: "#/components/responses/StorageUnavailable" }
+    delete:
+      tags: [Penyelenggara]
+      operationId: deleteEventBanner
+      summary: Menghapus banner event
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: Banner dihapus }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/venue-map:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    put:
+      tags: [Penyelenggara]
+      operationId: setEventVenueMap
+      summary: Mengunggah atau mengganti denah venue
+      description: |
+        Denah membantu pembeli memilih zona: harus memperlihatkan posisi panggung, nama setiap zona
+        sesuai nama zona di ZTix, dan pintu masuk. Kriteria berkas: JPEG atau PNG, maksimal 2 MB
+        setelah base64 dibuka, sisi terpanjang 1000 sampai 4000 piksel, sisi terpendek minimal 400
+        piksel, dan rasio bebas. Penyimpanannya sama dengan banner (bucket privat, nama acak, EXIF dibuang).
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BannerInput" }
+      responses:
+        "200":
+          description: Denah tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imageUrl]
+                properties:
+                  imageUrl: { type: string, examples: ["/api/events/2b1f.../venue-map?v=1767225600000"] }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "503": { $ref: "#/components/responses/StorageUnavailable" }
+    delete:
+      tags: [Penyelenggara]
+      operationId: deleteEventVenueMap
+      summary: Menghapus denah venue
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: Denah dihapus }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/zones/seated:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Penyelenggara]
+      operationId: addSeatedZone
+      summary: Menambah zona kursi dari layout grid atau template (FR-04, FR-05)
+      description: |
+        Isi `layout` untuk layout baru, atau `templateId` untuk menyalin template (AS-03).
+        Ditolak 409 bila layout event sudah terkunci karena tiket terjual (AS-08).
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SeatedZoneInput" }
+            example:
+              name: Tribun A
+              priceRegular: 150000
+              priceVip: 350000
+              layout: { cells: ["VVVVV.VVVVV", "RRRRR.RRRRR"], rowLabels: [A, B] }
+              saveAsTemplate: Auditorium Kampus
+      responses:
+        "201":
+          description: Zona dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, rows, columns]
+                properties:
+                  id: { type: string, format: uuid }
+                  rows: { type: integer }
+                  columns: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/organizer/events/{id}/zones/standing:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Penyelenggara]
+      operationId: addStandingZone
+      summary: Menambah zona berdiri berbasis kuota
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StandingZoneInput" }
+      responses:
+        "201":
+          description: Zona dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string, format: uuid }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/submit:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Penyelenggara]
+      operationId: submitEvent
+      summary: Mengajukan event DRAFT untuk ditinjau admin
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: "Status menjadi PENDING_REVIEW" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/organizer/events/{id}/staff:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: listStaff
+      summary: Petugas check-in yang ditugaskan ke event, beserta jumlah pindaiannya (US-08)
+      description: "`scanCount` dan `lastScanAt` dihitung dari log check-in event ini saja, termasuk pindaian yang ditolak."
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar petugas
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/StaffMember" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Penyelenggara]
+      operationId: addStaff
+      summary: Menugaskan akun CHECKIN_STAFF yang sudah ada ke event
+      description: Idempoten. Menugaskan ulang petugas yang sudah ditugaskan tetap dijawab 204.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "204": { description: "Petugas ditugaskan" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Event tidak ditemukan, atau tidak ada akun petugas dengan email itu
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /api/organizer/events/{id}/staff/accounts:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Penyelenggara]
+      operationId: createStaffAccount
+      summary: Membuat akun petugas check-in baru lalu menugaskannya ke event (US-08)
+      description: |
+        Role akun selalu `CHECKIN_STAFF` dan ditentukan server. Body yang memuat field lain, termasuk
+        `role`, ditolak 400. Password di-hash dengan PBKDF2 yang sama dengan registrasi dan tidak pernah
+        dikembalikan atau dicatat. Akun, penugasan, dan audit log (`staff.create`) disimpan dalam satu
+        transaksi. Email yang sudah terdaftar dijawab 409 `EMAIL_TAKEN`; untuk akun petugas yang sudah
+        ada, pakai `POST /api/organizer/events/{id}/staff`. Rate limit 20 akun per jam per penyelenggara.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffAccountInput" }
+      responses:
+        "201":
+          description: Akun dibuat dan ditugaskan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffMember" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/organizer/events/{id}/staff/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+      - $ref: "#/components/parameters/UserId"
+    delete:
+      tags: [Penyelenggara]
+      operationId: removeStaff
+      summary: Mencabut penugasan petugas dari event
+      description: |
+        Akun petugas tidak dihapus dan riwayat pindaiannya tetap tersimpan. Bila petugas tidak lagi
+        ditugaskan di event mana pun, semua session-nya dihapus sehingga perangkat di pintu masuk
+        langsung keluar. Dicatat di audit log sebagai `staff.remove`.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: "Penugasan dicabut" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Event bukan milik penyelenggara, atau petugas tidak ditugaskan ke event ini
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /api/organizer/events/{id}/checkins:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: getEventCheckIns
+      summary: Monitoring check-in satu event (US-08, FR-14)
+      description: |
+        `totalTickets` adalah jumlah tiket ACTIVE ditambah USED, dan `checkedIn` adalah jumlah tiket USED.
+        `logs` berisi 200 pindaian terbaru, termasuk yang ditolak. Frontend memanggilnya tiap 5 detik.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Progres dan log pindaian
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckInMonitor" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/orders:
+    get:
+      tags: [Penyelenggara]
+      operationId: listOrganizerOrders
+      summary: Transaksi untuk event milik penyelenggara (FR-15)
+      description: |
+        Dibagi per halaman dengan urutan yang sama seperti `GET /api/me/orders`. Kontak pembeli yang
+        dikirim hanya nama dan email; nomor WhatsApp tidak ikut. `eventId` milik penyelenggara lain atau
+        yang bukan UUID dijawab 404. `q` mencari di kode order, nama pembeli, dan email pembeli, lalu
+        memengaruhi `counts` dan `total`. `summary` dihitung dari order lunas pada event yang dipilih
+        (atau semua event) tanpa memperhatikan `status` dan `q`. Frontend memanggilnya tiap 10 detik.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: eventId
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/StatusFilter"
+        - name: q
+          in: query
+          required: false
+          description: Kata kunci pencarian, maksimal 100 karakter
+          schema: { type: string, maxLength: 100 }
+      responses:
+        "200":
+          description: Daftar order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerOrderList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/stats:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: getEventStats
+      summary: Terjual, ditahan, kapasitas, dan pendapatan per zona (FR-15)
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Statistik per zona
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ZoneStats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/export/tickets.csv:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: exportEventTickets
+      summary: Ekspor data pembeli per tiket ke CSV (FR-16, UC-15)
+      description: |
+        Satu baris per tiket yang sudah terbit (belum atau sudah check-in), diurutkan per kode order.
+        Kolom: kode order, nama dan email pemesan, zona, kursi, kelas, harga tiket, status tiket,
+        waktu bayar dan waktu check-in dalam WIB. Nomor WhatsApp pembeli tidak ikut. Berkas diawali
+        BOM UTF-8, dan sel yang diawali `=`, `+`, `-`, `@`, tab, atau CR diberi awalan `'` agar tidak
+        dijalankan sebagai rumus oleh spreadsheet. Paling banyak 200.000 baris.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Berkas CSV (unduhan)
+          headers:
+            Content-Disposition:
+              schema: { type: string, examples: ['attachment; filename="ztix-1a2b3c4d-pembeli-20261214.csv"'] }
+          content:
+            text/csv:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/events/{id}/export/sales.csv:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: exportEventSales
+      summary: Ekspor laporan penjualan per zona ke CSV (FR-16, UC-15)
+      description: |
+        Satu baris per zona (kapasitas, terjual, ditahan, sisa, pendapatan tanpa biaya layanan)
+        ditambah baris Total. Angkanya sama dengan `GET /api/organizer/events/{id}/stats`.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Berkas CSV (unduhan)
+          content:
+            text/csv:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/templates:
+    get:
+      tags: [Penyelenggara]
+      operationId: listTemplates
+      summary: Template layout milik penyelenggara (FR-05)
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar template
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TemplateSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/organizer/zones/{zoneId}/seats:
+    parameters: [{ $ref: "#/components/parameters/ZoneId" }]
+    get:
+      tags: [Penyelenggara]
+      operationId: getOrganizerSeatMap
+      summary: Peta kursi zona milik penyelenggara, apa pun status event-nya
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Daftar kursi
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Seat" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/organizer/zones/{zoneId}/seats/{seatId}/block:
+    parameters:
+      - { $ref: "#/components/parameters/ZoneId" }
+      - { $ref: "#/components/parameters/SeatId" }
+    post:
+      tags: [Penyelenggara]
+      operationId: setSeatBlocked
+      summary: Memblokir atau membuka blokir kursi yang belum terjual (AS-08)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [blocked]
+              properties:
+                blocked: { type: boolean }
+      responses:
+        "204": { description: "Status kursi diubah" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ---------------- Admin ----------------
+  /api/admin/organizers:
+    get:
+      tags: [Admin]
+      operationId: adminListOrganizers
+      summary: Daftar penyelenggara menurut status verifikasi
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: verified
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Daftar penyelenggara (maks 200)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AdminOrganizer" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/organizers/{id}/verify:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Admin]
+      operationId: adminVerifyOrganizer
+      summary: Memverifikasi akun penyelenggara (FR-02), tercatat di audit log
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: "Penyelenggara terverifikasi" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/admin/events:
+    get:
+      tags: [Admin]
+      operationId: adminListEvents
+      summary: Daftar event menurut status, bawaan PENDING_REVIEW
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/EventStatus" }
+      responses:
+        "200":
+          description: Daftar event (maks 200)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AdminEvent" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/events/{id}/review:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Admin]
+      operationId: adminReviewEvent
+      summary: Menyetujui event (PUBLISHED) atau mengembalikannya ke DRAFT (FR-02)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [approve]
+              properties:
+                approve: { type: boolean }
+      responses:
+        "204": { description: "Keputusan disimpan dan tercatat di audit log" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/admin/orders:
+    get:
+      tags: [Admin]
+      operationId: adminListOrders
+      summary: Order yang perlu refund manual atau sudah direfund (temuan T1, W-03)
+      description: |
+        Hanya status NEEDS_REFUND dan REFUNDED yang dilayani, karena daftar ini berisi data pribadi pembeli.
+        NEEDS_REFUND diurutkan dari yang paling lama menunggu, REFUNDED dari yang paling baru direfund.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [NEEDS_REFUND, REFUNDED], default: NEEDS_REFUND }
+      responses:
+        "200":
+          description: Daftar order (maks 200)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/RefundOrder" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/orders/{id}/refunded:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [Admin]
+      operationId: adminMarkRefunded
+      summary: Menandai order Perlu Refund sebagai sudah direfund (UC-16, T1, W-03)
+      description: |
+        Dana dikembalikan admin lewat dashboard Xendit, di luar sistem. Endpoint ini hanya mencatat nomor
+        referensi refund dan mengubah status order dari NEEDS_REFUND menjadi REFUNDED, lalu menulis audit log
+        `order.refunded`. Tidak ada uang yang bergerak lewat endpoint ini. Idempoten: order yang sudah REFUNDED
+        dijawab 204 tanpa mengubah referensi pertama.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reference]
+              properties:
+                reference:
+                  type: string
+                  minLength: 3
+                  maxLength: 100
+                  description: Nomor referensi refund dari dashboard Xendit, misalnya rfd-...
+      responses:
+        "204": { description: "Order tercatat sudah direfund (atau memang sudah direfund sebelumnya)" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: ztix_session
+      description: Cookie HttpOnly hasil login. Di production namanya `__Host-ztix_session`.
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: Token dari `csrfToken` pada respons login atau `GET /api/auth/session`. Wajib untuk POST dan DELETE yang memakai session.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    MediaVersion:
+      name: v
+      in: query
+      required: false
+      description: Penanda versi untuk cache (waktu ubah dalam milidetik), diabaikan server
+      schema: { type: string }
+    ZoneId:
+      name: zoneId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SeatId:
+      name: seatId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      required: false
+      description: Nomor halaman mulai dari 1. Halaman di luar jangkauan menghasilkan `orders` kosong.
+      schema: { type: integer, minimum: 1, maximum: 10000, default: 1 }
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      description: |
+        Satu atau beberapa status order, dipisah koma (`?status=FAILED,CANCELLED`) atau diulang.
+        Kosong berarti semua status. Status yang tidak dikenal dijawab 400.
+      style: form
+      explode: false
+      schema:
+        type: array
+        items: { $ref: "#/components/schemas/OrderStatus" }
+
+  responses:
+    BadRequest:
+      description: Input tidak valid (INVALID_INPUT), termasuk field yang tidak dikenal
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Belum login (UNAUTHENTICATED) atau email/password salah (INVALID_CREDENTIALS)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Role tidak sesuai (FORBIDDEN), penyelenggara belum diverifikasi (ORGANIZER_NOT_VERIFIED), atau token CSRF salah (CSRF)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Data tidak ada atau bukan milik pengguna (NOT_FOUND)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Status data tidak mengizinkan aksi ini (INVALID_STATE, EMAIL_TAKEN, QUOTA_INSUFFICIENT, NOT_ON_SALE)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnsupportedMediaType:
+      description: Content-Type bukan application/json (UNSUPPORTED_MEDIA_TYPE)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Terlalu banyak permintaan (RATE_LIMITED). Lihat header Retry-After.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: Kesalahan server (INTERNAL). Detail hanya ada di log server, cocokkan lewat header X-Request-ID.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    StorageUnavailable:
+      description: Bucket gambar belum dikonfigurasi atau tidak bisa dihubungi (STORAGE_UNAVAILABLE). Detail hanya ada di log server.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Image:
+      description: Isi berkas gambar
+      content:
+        image/jpeg:
+          schema: { type: string, format: binary }
+        image/png:
+          schema: { type: string, format: binary }
+
+  schemas:
+    # ---------- Umum ----------
+    StatusOk:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, examples: [ok] }
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: Kode error yang stabil untuk dipakai kode frontend
+          enum: [INVALID_INPUT, UNAUTHENTICATED, INVALID_CREDENTIALS, FORBIDDEN, ORGANIZER_NOT_VERIFIED, CSRF,
+                 NOT_FOUND, INVALID_STATE, EMAIL_TAKEN, QUOTA_INSUFFICIENT, NOT_ON_SALE, HOLD_EXPIRED,
+                 SEAT_UNAVAILABLE, UNSUPPORTED_MEDIA_TYPE, RATE_LIMITED, INVALID_SIGNATURE, REJECTED,
+                 NOT_READY, PAYMENT_UNAVAILABLE, IDEMPOTENCY_KEY_REUSED, PAYMENT_IN_PROGRESS,
+                 STORAGE_UNAVAILABLE, INTERNAL]
+        message:
+          type: string
+          description: Pesan berbahasa Indonesia untuk ditampilkan ke pengguna
+    SeatUnavailableError:
+      type: object
+      required: [error, message, unavailableSeats]
+      properties:
+        error: { type: string, const: SEAT_UNAVAILABLE }
+        message: { type: string }
+        unavailableSeats:
+          type: array
+          description: ID kursi yang sudah diambil order lain
+          items: { type: string, format: uuid }
+    Rupiah:
+      type: integer
+      format: int64
+      minimum: 0
+      description: Nominal dalam rupiah penuh, tanpa desimal
+
+    # ---------- Enum ----------
+    Role: { type: string, enum: [BUYER, ORGANIZER, ADMIN, CHECKIN_STAFF] }
+    EventStatus: { type: string, enum: [DRAFT, PENDING_REVIEW, PUBLISHED, FINISHED] }
+    ZoneType: { type: string, enum: [SEATED, STANDING] }
+    SeatClass: { type: string, enum: [REGULAR, VIP] }
+    SeatStatus: { type: string, enum: [AVAILABLE, HELD, SOLD, BLOCKED] }
+    OrderStatus: { type: string, enum: [AWAITING_PAYMENT, PAID, EXPIRED, FAILED, CANCELLED, NEEDS_REFUND, REFUNDED] }
+    PaymentMethod: { type: string, enum: [QRIS, BCA_VA, BNI_VA, BRI_VA, MANDIRI_VA, SHOPEEPAY] }
+    TicketStatus: { type: string, enum: [ACTIVE, USED, CANCELLED] }
+    StagePosition:
+      type: string
+      enum: [TOP, BOTTOM, LEFT, RIGHT, NONE]
+      description: |
+        Sisi grid zona kursi tempat panggung berada. NONE bila tidak ada panggung di tepi grid,
+        misalnya tribun samping atau zona yang panggungnya hanya digambar di dalam grid (`stageAreas`).
+    StageArea:
+      type: object
+      description: |
+        Satu persegi panggung di dalam grid zona kursi, hasil penggabungan sel `S` pada layout.
+        Indeks dihitung dari 0, sama dengan `gridRow` dan `gridCol` kursi. Bentuk T (catwalk)
+        menjadi dua persegi. Maksimal 10 persegi per zona.
+      required: [row, col, rows, cols]
+      properties:
+        row: { type: integer, minimum: 0 }
+        col: { type: integer, minimum: 0 }
+        rows: { type: integer, minimum: 1 }
+        cols: { type: integer, minimum: 1 }
+
+    # ---------- Auth ----------
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email }
+        phone: { type: string, examples: ["081234567890"] }
+        password: { type: string, minLength: 10, maxLength: 128 }
+        role: { type: string, enum: [BUYER, ORGANIZER], default: BUYER }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    User:
+      type: object
+      required: [id, name, email, role, verified]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: "#/components/schemas/Role" }
+        verified: { type: boolean, description: "Bermakna untuk ORGANIZER, akun lain selalu true" }
+    Session:
+      type: object
+      required: [user, csrfToken]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        csrfToken: { type: string, description: "Simpan di memori, jangan di localStorage" }
+
+    # ---------- Katalog ----------
+    Event:
+      type: object
+      required: [id, title, venueName, startAt, salesStart, salesEnd, maxTicketsPerOrder, holdMinutes]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        venueName: { type: string }
+        venueMapUrl:
+          type: string
+          description: Alamat denah venue (`GET /api/events/{id}/venue-map?v=...`). Tidak ada bila event belum punya denah.
+        startAt: { type: string, format: date-time }
+        salesStart: { type: string, format: date-time }
+        salesEnd: { type: string, format: date-time }
+        maxTicketsPerOrder: { type: integer, minimum: 1, maximum: 10 }
+        holdMinutes: { type: integer, minimum: 10, maximum: 30 }
+        imageUrl:
+          type: string
+          description: Alamat banner (`GET /api/events/{id}/banner?v=...`). Tidak ada bila event belum punya banner.
+        minPrice:
+          description: |
+            Harga tiket termurah tanpa biaya layanan, dihitung dari zona berdiri dan kelas kursi yang
+            masih punya kursi bukan diblokir. Null bila event belum punya zona.
+          oneOf:
+            - { $ref: "#/components/schemas/Rupiah" }
+            - { type: "null" }
+    BannerInput:
+      type: object
+      required: [data]
+      additionalProperties: false
+      properties:
+        data:
+          type: string
+          contentEncoding: base64
+          description: Isi berkas JPEG atau PNG dalam base64 standar, tanpa awalan `data:`
+    Zone:
+      type: object
+      description: Field harga dan grid hanya ada untuk SEATED, `price` dan `remainingQuota` hanya untuk STANDING.
+      required: [id, name, type]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        type: { $ref: "#/components/schemas/ZoneType" }
+        rows: { type: integer }
+        columns: { type: integer }
+        priceRegular: { $ref: "#/components/schemas/Rupiah" }
+        priceVip: { $ref: "#/components/schemas/Rupiah" }
+        stagePosition: { $ref: "#/components/schemas/StagePosition" }
+        stageAreas:
+          type: array
+          maxItems: 10
+          description: Panggung di dalam grid. Tidak ada bila zona tidak punya sel S.
+          items: { $ref: "#/components/schemas/StageArea" }
+        price: { $ref: "#/components/schemas/Rupiah" }
+        remainingQuota: { type: integer }
+    Seat:
+      type: object
+      required: [id, rowLabel, number, gridRow, gridCol, class, status]
+      properties:
+        id: { type: string, format: uuid }
+        rowLabel: { type: string, examples: [A] }
+        number: { type: integer, description: "Nomor kursi dalam baris, lorong tidak diberi nomor" }
+        gridRow: { type: integer, description: "Posisi baris di grid, mulai 0" }
+        gridCol: { type: integer, description: "Posisi kolom di grid, mulai 0" }
+        class: { $ref: "#/components/schemas/SeatClass" }
+        status: { $ref: "#/components/schemas/SeatStatus" }
+
+    # ---------- Pembelian ----------
+    Selection:
+      type: object
+      additionalProperties: false
+      description: Isi salah satu. `seatIds` untuk zona SEATED, `quantity` untuk zona STANDING.
+      properties:
+        seatIds:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items: { type: string, format: uuid }
+        quantity: { type: integer, minimum: 1, maximum: 10 }
+    CreateOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [zoneId, selection]
+      properties:
+        zoneId: { type: string, format: uuid }
+        selection: { $ref: "#/components/schemas/Selection" }
+    Order:
+      type: object
+      required: [id, code, status, zoneId, zoneType, quantity, subtotal, serviceFee, total, holdExpiresAt, serverTime]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, examples: [ZTX-20261207-AB12CD] }
+        status: { $ref: "#/components/schemas/OrderStatus" }
+        zoneId: { type: string, format: uuid }
+        zoneType: { $ref: "#/components/schemas/ZoneType" }
+        quantity: { type: integer }
+        subtotal: { $ref: "#/components/schemas/Rupiah" }
+        serviceFee: { $ref: "#/components/schemas/Rupiah" }
+        total: { $ref: "#/components/schemas/Rupiah" }
+        holdExpiresAt: { type: string, format: date-time }
+        serverTime:
+          type: string
+          format: date-time
+          description: Waktu server saat respons dibuat. Frontend menghitung mundur dari selisih ini, tidak dari jam perangkat.
+    Contact:
+      type: object
+      additionalProperties: false
+      required: [name, email, phone]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email }
+        phone: { type: string, pattern: "^\\+?[0-9]{9,15}$" }
+    CheckoutRequest:
+      type: object
+      additionalProperties: false
+      required: [contact, method]
+      properties:
+        contact: { $ref: "#/components/schemas/Contact" }
+        method: { $ref: "#/components/schemas/PaymentMethod" }
+    PaymentInstruction:
+      type: object
+      required: [method, amount, expiresAt]
+      properties:
+        method: { $ref: "#/components/schemas/PaymentMethod" }
+        vaNumber: { type: string, description: "Untuk metode VA" }
+        bank: { type: string }
+        qrString: { type: string, description: "Untuk QRIS, dan QR ShopeePay di desktop" }
+        qrImageUrl: { type: string, format: uri }
+        paymentUrl: { type: string, format: uri, description: "Tautan HTTPS ke halaman e-wallet (ShopeePay)" }
+        amount: { $ref: "#/components/schemas/Rupiah" }
+        expiresAt: { type: string, format: date-time }
+
+    # ---------- Pembayaran ----------
+    PaymentNotification:
+      type: object
+      description: Subset field webhook Xendit Payments API v3 yang dipakai ZTix.
+      required: [event, data]
+      properties:
+        event: { type: string, examples: [payment.capture, payment.failure, payment_request.expiry, payment.expiry] }
+        data:
+          type: object
+          required: [reference_id]
+          properties:
+            reference_id: { type: string, description: "Kode order ZTix" }
+            payment_request_id: { type: string }
+            payment_id: { type: string }
+            currency: { type: string, examples: [IDR] }
+            request_amount: { type: number, examples: [710000] }
+            status: { type: string, examples: [SUCCEEDED, FAILED, EXPIRED] }
+            captures:
+              type: array
+              items:
+                type: object
+                properties:
+                  capture_amount: { type: number }
+
+    # ---------- Tiket dan check-in ----------
+    Ticket:
+      type: object
+      required: [id, eventId, zoneName, seatLabel, qrToken, status, issuedAt, checkedInAt]
+      properties:
+        id: { type: string, format: uuid }
+        eventId: { type: string, format: uuid }
+        zoneName: { type: string }
+        seatLabel: { type: string, description: "Kosong untuk zona berdiri" }
+        qrToken: { type: string, description: "256 bit acak base64url, isi QR" }
+        status: { $ref: "#/components/schemas/TicketStatus" }
+        issuedAt: { type: string, format: date-time }
+        checkedInAt: { type: [string, "null"], format: date-time }
+    CheckInRequest:
+      type: object
+      additionalProperties: false
+      required: [eventId, token]
+      properties:
+        eventId: { type: string, format: uuid }
+        token: { type: string }
+    CheckInResult:
+      type: object
+      required: [valid]
+      properties:
+        valid: { type: boolean }
+        reason: { type: string, enum: [NOT_FOUND, ALREADY_USED, WRONG_EVENT] }
+        zoneName: { type: string }
+        seatLabel: { type: string }
+        checkedInAt: { type: string, format: date-time }
+    StaffEvent:
+      type: object
+      required: [id, title, venueName, startAt]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        venueName: { type: string }
+        startAt: { type: string, format: date-time }
+
+    # ---------- Transaksi ----------
+    OrderSummary:
+      type: object
+      required: [id, code, status, eventId, eventTitle, eventStartAt, zoneName, zoneType, quantity, seatLabels,
+                 subtotal, serviceFee, total, method, createdAt, holdExpiresAt, paidAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, examples: [ZTX-20270106-A1B2C3] }
+        status: { $ref: "#/components/schemas/OrderStatus" }
+        eventId: { type: string, format: uuid }
+        eventTitle: { type: string }
+        eventStartAt: { type: string, format: date-time }
+        zoneName: { type: string }
+        zoneType: { $ref: "#/components/schemas/ZoneType" }
+        quantity: { type: integer }
+        seatLabels:
+          type: array
+          description: Label kursi seperti "A5", kosong untuk zona berdiri
+          items: { type: string }
+        subtotal: { $ref: "#/components/schemas/Rupiah" }
+        serviceFee: { $ref: "#/components/schemas/Rupiah" }
+        total: { $ref: "#/components/schemas/Rupiah" }
+        method:
+          description: Metode bayar dari pembayaran terakhir, null bila pembeli belum memilih
+          oneOf:
+            - { $ref: "#/components/schemas/PaymentMethod" }
+            - { type: "null" }
+        createdAt: { type: string, format: date-time }
+        holdExpiresAt: { type: string, format: date-time }
+        paidAt: { type: [string, "null"], format: date-time }
+        updatedAt: { type: string, format: date-time }
+    PartnerOrder:
+      allOf:
+        - $ref: "#/components/schemas/OrderSummary"
+        - type: object
+          required: [buyerName, buyerEmail]
+          properties:
+            buyerName: { type: string, description: "Nama kontak saat checkout, atau nama akun bila belum checkout" }
+            buyerEmail: { type: string, format: email }
+    PageInfo:
+      type: object
+      required: [page, pageSize, total, totalPages, counts]
+      properties:
+        page: { type: integer, minimum: 1 }
+        pageSize: { type: integer, minimum: 1, maximum: 100 }
+        total: { type: integer, description: "Jumlah order yang cocok dengan filter `status` (dan `q`)" }
+        totalPages: { type: integer, description: "0 bila tidak ada order" }
+        counts:
+          type: object
+          description: Jumlah order per status tanpa filter `status`. Status yang tidak punya order tidak muncul.
+          additionalProperties: { type: integer }
+          examples: [{ AWAITING_PAYMENT: 1, PAID: 12, EXPIRED: 3 }]
+    OrderList:
+      allOf:
+        - $ref: "#/components/schemas/PageInfo"
+        - type: object
+          required: [serverTime, orders]
+          properties:
+            serverTime: { type: string, format: date-time, description: "Untuk hitung mundur sisa waktu bayar (FR-08)" }
+            orders:
+              type: array
+              items: { $ref: "#/components/schemas/OrderSummary" }
+    PartnerOrderList:
+      allOf:
+        - $ref: "#/components/schemas/PageInfo"
+        - type: object
+          required: [serverTime, orders, summary]
+          properties:
+            serverTime: { type: string, format: date-time }
+            orders:
+              type: array
+              items: { $ref: "#/components/schemas/PartnerOrder" }
+            summary:
+              type: object
+              required: [revenue, ticketsSold]
+              properties:
+                revenue: { $ref: "#/components/schemas/Rupiah" }
+                ticketsSold: { type: integer }
+
+    # ---------- Petugas dan monitoring check-in ----------
+    StaffAccountInput:
+      type: object
+      additionalProperties: false
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10, maxLength: 128 }
+    StaffMember:
+      type: object
+      required: [id, name, email, assignedAt, scanCount, lastScanAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        assignedAt: { type: string, format: date-time }
+        scanCount: { type: integer, description: "Jumlah pindaian di event ini, termasuk yang ditolak" }
+        lastScanAt: { type: [string, "null"], format: date-time }
+    CheckInOutcome: { type: string, enum: [VALID, ALREADY_USED, WRONG_EVENT, NOT_FOUND] }
+    CheckInLog:
+      type: object
+      description: Zona, kursi, dan kode order tidak dikirim untuk NOT_FOUND dan WRONG_EVENT. Token QR tidak pernah dikirim.
+      required: [id, at, outcome, staffName]
+      properties:
+        id: { type: string, format: uuid }
+        at: { type: string, format: date-time }
+        outcome: { $ref: "#/components/schemas/CheckInOutcome" }
+        staffName: { type: string }
+        zoneName: { type: string }
+        seatLabel: { type: string }
+        orderCode: { type: string }
+    CheckInMonitor:
+      type: object
+      required: [serverTime, totalTickets, checkedIn, logs]
+      properties:
+        serverTime: { type: string, format: date-time }
+        totalTickets: { type: integer, description: "Tiket ACTIVE ditambah USED" }
+        checkedIn: { type: integer, description: "Tiket USED" }
+        logs:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/components/schemas/CheckInLog" }
+
+    # ---------- Penyelenggara ----------
+    EventInput:
+      type: object
+      additionalProperties: false
+      required: [title, venueName, startAt, salesStart, salesEnd, venueCapacity]
+      properties:
+        title: { type: string, minLength: 1 }
+        venueName: { type: string, minLength: 1 }
+        startAt: { type: string, format: date-time }
+        salesStart: { type: string, format: date-time }
+        salesEnd: { type: string, format: date-time, description: "Harus setelah salesStart dan tidak setelah startAt" }
+        maxTicketsPerOrder: { type: integer, minimum: 1, maximum: 10, default: 4 }
+        holdMinutes: { type: integer, minimum: 10, maximum: 30, default: 15, description: "AS-04" }
+        venueCapacity:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: |
+            Kapasitas izin venue dalam orang. Total kursi semua zona kursi (termasuk yang diblokir)
+            ditambah kuota zona berdiri tidak boleh melebihinya; zona yang melampaui dijawab 400.
+    OrganizerEvent:
+      allOf:
+        - $ref: "#/components/schemas/Event"
+        - type: object
+          required: [status, layoutLocked, venueCapacity]
+          properties:
+            status: { $ref: "#/components/schemas/EventStatus" }
+            layoutLocked: { type: boolean, description: "AS-08, true setelah tiket pertama terjual" }
+            venueCapacity:
+              description: Kapasitas izin venue. Null untuk event yang dibuat sebelum migrasi 0007 dan tidak divalidasi.
+              oneOf:
+                - { type: integer, minimum: 1, maximum: 1000000 }
+                - { type: "null" }
+            capacityUsed:
+              type: integer
+              description: Kursi ditambah kuota berdiri semua zona. Hanya dikirim di `GET /api/organizer/events/{id}`.
+    OrganizerZone:
+      type: object
+      required: [id, name, type, rows, columns, priceRegular, priceVip, price, capacity, heldCount, soldCount, stagePosition, stageAreas]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        type: { $ref: "#/components/schemas/ZoneType" }
+        rows: { type: integer }
+        columns: { type: integer }
+        priceRegular: { $ref: "#/components/schemas/Rupiah" }
+        priceVip: { $ref: "#/components/schemas/Rupiah" }
+        stagePosition: { $ref: "#/components/schemas/StagePosition" }
+        stageAreas:
+          type: array
+          maxItems: 10
+          description: Panggung di dalam grid. Array kosong untuk zona berdiri atau zona tanpa sel S.
+          items: { $ref: "#/components/schemas/StageArea" }
+        price: { $ref: "#/components/schemas/Rupiah" }
+        capacity: { type: integer, description: "Kuota zona berdiri" }
+        heldCount: { type: integer }
+        soldCount: { type: integer }
+    LayoutInput:
+      type: object
+      additionalProperties: false
+      required: [cells]
+      description: |
+        Satu string untuk satu baris, satu karakter untuk satu kolom. `R` kursi Reguler,
+        `V` kursi VIP, `.` lorong, `X` kursi dibuat dalam status BLOCKED, `S` panggung di dalam
+        grid (tidak menjadi kursi dan tidak diberi nomor). Maksimal 100 x 100, semua baris harus
+        sama panjang, dan sel S yang bersambung digabung menjadi paling banyak 10 persegi.
+      properties:
+        cells:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string, pattern: "^[RVXS.]{1,100}$" }
+        rowLabels:
+          type: array
+          description: Bawaan A, B, ..., Z, AA, AB, ... Harus unik dan sejumlah baris.
+          items: { type: string, minLength: 1 }
+    SeatedZoneInput:
+      type: object
+      additionalProperties: false
+      required: [name, priceRegular, priceVip]
+      properties:
+        name: { type: string, minLength: 1 }
+        priceRegular: { $ref: "#/components/schemas/Rupiah" }
+        priceVip: { $ref: "#/components/schemas/Rupiah" }
+        layout: { $ref: "#/components/schemas/LayoutInput" }
+        stagePosition:
+          allOf: [{ $ref: "#/components/schemas/StagePosition" }]
+          default: TOP
+          description: Sisi grid tempat panggung digambar pada peta kursi pembeli. Panggung di dalam grid memakai sel S di layout.
+        templateId: { type: string, format: uuid, description: "Bila diisi, layout diambil dari template ini" }
+        saveAsTemplate: { type: string, description: "Nama template baru dari layout ini" }
+    StandingZoneInput:
+      type: object
+      additionalProperties: false
+      required: [name, capacity, price]
+      properties:
+        name: { type: string, minLength: 1 }
+        capacity: { type: integer, minimum: 1, maximum: 1000000 }
+        price: { $ref: "#/components/schemas/Rupiah" }
+    TemplateSummary:
+      type: object
+      required: [id, name, rows, columns, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        rows: { type: integer }
+        columns: { type: integer }
+        createdAt: { type: string, format: date-time }
+    ZoneStats:
+      type: object
+      required: [zoneId, zoneName, type, sold, held, capacity, revenue]
+      properties:
+        zoneId: { type: string, format: uuid }
+        zoneName: { type: string }
+        type: { $ref: "#/components/schemas/ZoneType" }
+        sold: { type: integer }
+        held: { type: integer }
+        capacity: { type: integer }
+        revenue: { $ref: "#/components/schemas/Rupiah" }
+
+    # ---------- Admin ----------
+    AdminOrganizer:
+      type: object
+      required: [id, name, email, phone, organizationName, verified, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string }
+        organizationName: { type: string }
+        verified: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    AdminEvent:
+      type: object
+      required: [id, title, venueName, organizerName, startAt, salesStart, salesEnd, status, zoneCount]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        venueName: { type: string }
+        organizerName: { type: string }
+        startAt: { type: string, format: date-time }
+        salesStart: { type: string, format: date-time }
+        salesEnd: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/EventStatus" }
+        zoneCount: { type: integer }
+    RefundOrder:
+      type: object
+      required: [id, code, status, eventTitle, zoneName, buyerName, buyerEmail, buyerPhone, total, gatewayRef, paidAt, updatedAt, refundRef, refundedAt]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        status: { type: string, enum: [NEEDS_REFUND, REFUNDED] }
+        refundRef: { type: string, description: "Nomor referensi refund dari dashboard Xendit, kosong bila belum direfund" }
+        refundedAt: { type: [string, "null"], format: date-time }
+        eventTitle: { type: string }
+        zoneName: { type: string }
+        buyerName: { type: string }
+        buyerEmail: { type: string, format: email }
+        buyerPhone: { type: string }
+        total: { $ref: "#/components/schemas/Rupiah" }
+        gatewayRef: { type: string, description: "ID transaksi di payment gateway, untuk proses refund" }
+        paidAt: { type: [string, "null"], format: date-time }
+        updatedAt: { type: string, format: date-time }

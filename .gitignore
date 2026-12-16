@@ -24,6 +24,5 @@ node_modules/
 # Pengaturan lokal (bisa berisi data pribadi)
 .claude/settings.local.json
 Laporan
-docs
 .claude
 Referensi
