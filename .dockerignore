@@ -1,0 +1,9 @@
+.env
+.env.*
+.git
+bin
+docs
+.claude
+**/node_modules
+frontend/dist
+backend/internal/webui/dist/assets

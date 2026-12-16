@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+# Session uji beban dari Referensi/loadtest/seed-loadtest.sql
+Referensi/loadtest/tokens.csv
+Referensi/loadtest/*.json
 
 # Hasil build
 bin/
@@ -18,5 +21,9 @@ node_modules/
 .vscode/
 *.swp
 
-# Pengaturan lokal Claude Code (bisa berisi data pribadi)
+# Pengaturan lokal (bisa berisi data pribadi)
 .claude/settings.local.json
+Laporan
+docs
+.claude
+Referensi

@@ -11,7 +11,7 @@ Repo ini adalah boilerplate monolith yang mengikuti rancangan pada laporan UTS R
 | Backend | Go 1.24, standard library (`net/http`, `database/sql`, `log/slog`, `crypto/pbkdf2`), driver `pgx/v5` |
 | Frontend | React 18, TypeScript 5, Vite 5, React Router 6 |
 | Database | PostgreSQL 16 |
-| Pembayaran | Xendit Core API (VA BCA, BNI, BRI, QRIS), dengan gateway palsu untuk development |
+| Pembayaran | Xendit Payments API v3 (QRIS, VA BCA, BNI, BRI, Mandiri, ShopeePay). Development memakai mode test Xendit |
 
 ## Struktur folder
 
@@ -23,7 +23,7 @@ ztix/
 │       ├── domain/            entity, enum, error domain
 │       ├── order/             OrderService (UC-07, SEQ-xx)
 │       ├── inventory/         SeatInventory dan QuotaInventory
-│       ├── payment/           PaymentService, Xendit, gateway palsu
+│       ├── payment/           PaymentService, klien Xendit
 │       ├── ticket/            e-ticket dan check-in
 │       ├── event/             event, zona, layout grid, template
 │       ├── admin/             antrean kerja admin (hanya baca)
@@ -56,8 +56,8 @@ Prasyarat: Go 1.24 atau lebih baru, Node.js 20 atau lebih baru, GNU make, dan Do
 Di Windows, pasang make dengan `winget install ezwinports.make`, lalu buka terminal baru. Makefile ini sengaja tidak memakai perintah khusus shell POSIX, sehingga bisa dijalankan dari PowerShell, cmd, maupun Git Bash. Operasi file seperti menyalin hasil build frontend dikerjakan oleh `scripts/tasks.mjs`.
 
 ```bash
-cp .env.example .env     # PowerShell: Copy-Item .env.example .env
-make dev-db      # PostgreSQL di localhost:5432
+cp backend/.env.example backend/.env   # konfigurasi backend: DATABASE_URL Supabase, key Xendit
+cp .env.example .env                   # konfigurasi frontend (hanya variabel VITE_)
 make seed        # migrasi + data contoh
 make run         # backend di http://localhost:8080
 ```
@@ -92,7 +92,7 @@ Seed membuat event "Konser Demo ZTix" yang sudah tayang, dengan zona kursi "Trib
 
 1. Masuk sebagai `buyer@ztix.local`, buka event contoh, pilih Tribun A, pilih beberapa kursi, lalu tekan Pesan.
 2. Isi data pemesan, pilih metode bayar, lalu tekan Bayar.
-3. Karena memakai gateway palsu, tekan tombol "Simulasikan lunas". Halaman akan berpindah ke status berhasil.
+3. Lunasi pembayaran lewat simulasi di Dashboard Xendit mode test. Webhook harus bisa mencapai laptopmu lewat tunnel HTTPS (lihat `docs/system-design/04-pembayaran.md`). Setelah webhook diterima, halaman berpindah sendiri ke status berhasil.
 4. Buka Tiket Saya. Dalam mode development, ID event dan kode tiket ditampilkan di bawah QR.
 5. Keluar, masuk sebagai `staff@ztix.local`, buka Check-in, lalu tempel ID event dan kode tiket. Coba validasi kode yang sama dua kali untuk melihat penolakan "Sudah dipakai" (AC-04).
 
@@ -106,14 +106,13 @@ Untuk mencoba sisi penyelenggara, masuk sebagai `organizer@ztix.local`. Dashboar
 make test        # go test ./... dan typecheck frontend
 ```
 
-Test Go tidak butuh database karena memakai fake di memori. Test `TestOpenAPIMatchesRoutes` juga memastikan setiap route di kode tercatat di `docs/api/openapi.yaml`. Logika SQL untuk hold dan kuota sudah diuji langsung ke PostgreSQL 16 dengan 200 transaksi paralel, dan hasilnya dicatat di `docs/system-design/03-hold-dan-konkurensi.md`.
+Test Go tidak butuh database dan tidak memanggil Xendit, karena memakai test double di memori dan server Xendit tiruan (`httptest`). Test `TestOpenAPIMatchesRoutes` juga memastikan setiap route di kode tercatat di `docs/api/openapi.yaml`. Logika SQL untuk hold dan kuota sudah diuji langsung ke PostgreSQL 16 dengan 200 transaksi paralel, dan hasilnya dicatat di `docs/system-design/03-hold-dan-konkurensi.md`.
 
 ## Batasan yang perlu diketahui
 
 - **Image Docker belum pernah di-build langsung.** `go.sum` sudah ada dan backend sudah dikompilasi dengan Go 1.24 seperti di Dockerfile, tetapi `docker build` sendiri belum dijalankan.
-- **Xendit belum diuji ke sandbox.** `XenditClient` disusun dari dokumentasi resmi. Uji keempat metode bayar di sandbox sebelum dipakai.
-- **Email dan WhatsApp masih berupa log.** Integrasi penyedia (misalnya SMTP dan WhatsApp Business API) dipasang lewat interface `notification.Sender`.
+- **Xendit baru diuji sampai pembuatan transaksi.** Payload keenam metode bayar sudah diterima mode test Xendit. Alur webhook ujung ke ujung dan ShopeePay di ponsel belum diuji.
+- **WhatsApp masih berupa log.** Email e-ticket sudah terkirim lewat SMTP bila `SMTP_*` di `backend/.env` diisi (tanpa itu email juga hanya dicatat ke log). Penyedia WhatsApp, misalnya WhatsApp Business API, dipasang lewat interface `notification.Sender`.
 - **Halaman penyelenggara dan admin masih kerangka.** Alurnya sudah tersambung ke API, tetapi tampilan dan validasi di sisi form masih minimal. Admin belum bisa menandai refund selesai.
-- **Ekspor CSV (FR-16) belum dikerjakan**, sesuai prioritas Could Have.
 
 Daftar lengkap yang wajib diselesaikan sebelum produksi ada di `docs/system-design/05-standar-keamanan.md`.

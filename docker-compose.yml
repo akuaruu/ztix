@@ -1,0 +1,73 @@
+# Lingkungan development lokal. Bukan konfigurasi produksi.
+# Port hanya dibuka ke 127.0.0.1 agar database tidak terjangkau dari jaringan lain.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ztix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ztix-dev-only}
+      POSTGRES_DB: ztix
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ztix -d ztix"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Redis untuk cache dan rate limit bersama. Hanya dibuka ke 127.0.0.1 dan
+  # wajib password. Tanpa persistence karena isinya hanya cache yang bisa
+  # dibangun ulang dari PostgreSQL. allkeys-lru membuang kunci lama saat
+  # memori penuh, bukan menolak tulis.
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:-ztix-dev-only}
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-ztix-dev-only}", "--no-auth-warning", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Mailpit untuk testing email
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1:1025:1025"   # SMTP
+      - "127.0.0.1:8025:8025"   # Web UI
+
+  app:
+    build: .
+    profiles: ["app"] # jalankan dengan: docker compose --profile app up --build
+    # Konfigurasi backend (key Xendit, Google OAuth) diambil dari backend/.env.
+    # DATABASE_URL di bawah menimpa nilai dari file itu agar memakai database lokal.
+    env_file: backend/.env
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgres://ztix:${POSTGRES_PASSWORD:-ztix-dev-only}@db:5432/ztix?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD:-ztix-dev-only}@redis:6379/0
+      COOKIE_SECURE: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  pgdata:
