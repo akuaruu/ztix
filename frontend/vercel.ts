@@ -1,13 +1,13 @@
 /// <reference types="node" />
-import type { VercelConfig } from "@vercel/config/v1";
+import { routes, type VercelConfig } from "@vercel/config/v1";
 
-const backend = process.env.BACKEND_URL; // tanpa "/" di akhir
+const backend = process.env.BACKEND_URL?.replace(/\/+$/, "");
 if (!backend) throw new Error("BACKEND_URL belum diset");
 
 export const config: VercelConfig = {
   rewrites: [
-    { source: "/api/:path*", destination: `${backend}/api/:path*` },
-    { source: "/healthz", destination: `${backend}/healthz` },
-    { source: "/(.*)", destination: "/index.html" },
+    routes.rewrite("/api/:path*", `${backend}/api/:path*`),
+    routes.rewrite("/healthz", `${backend}/healthz`),
+    routes.rewrite("/(.*)", "/index.html"),
   ],
 };
