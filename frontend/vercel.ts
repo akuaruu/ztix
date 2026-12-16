@@ -2,7 +2,7 @@
 import type { VercelConfig } from "@vercel/config/v1";
 
 const backend = process.env.BACKEND_URL; // tanpa "/" di akhir
-if (!backend) throw new Error("BACKEND_URL belum diset"); // gagalkan build
+if (!backend) throw new Error("BACKEND_URL belum diset");
 
 export const config: VercelConfig = {
   rewrites: [
